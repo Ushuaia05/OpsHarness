@@ -30,6 +30,7 @@ import json
 import math
 import re
 from datetime import datetime, timezone
+from fractions import Fraction
 from pathlib import Path
 
 from evolve import score
@@ -276,7 +277,14 @@ def aggregate(labels: list[dict], *, merge: bool = False) -> dict:
     rows = _case_rows(labels, merge)
     summary = E.summarize_scores(rows) if rows else []
     overall = summary[0] if summary else {}
-    n_scored = sum(1 for r in rows if r.get("status") != "invalid_gt")
+    scored = [r for r in rows if r.get("status") != "invalid_gt"]
+    n_scored = len(scored)
+    # The standard summary rounds Avg Tokens for display. Keep the gate input
+    # unrounded when every scored case has a measured integer cost.
+    if scored and all(type(r["tokens"]) is int and r["tokens"] > 0 for r in scored):
+        mean_tokens = overall["Tokens"] / n_scored
+    else:
+        mean_tokens = overall.get("Avg Tokens") or _mean(labels, ("cost", "total_tokens"))
     return {
         "n_labels": len(labels),
         "n_scored": n_scored,
@@ -290,12 +298,44 @@ def aggregate(labels: list[dict], *, merge: bool = False) -> dict:
         "avg_score": overall.get("Avg Score"),
         "top1_avg_score": overall.get("Top1 Avg Score"),
         "top1_partial_accuracy": overall.get("Top1 Partial Accuracy"),
-        "mean_total_tokens": overall.get("Avg Tokens") or _mean(labels, ("cost", "total_tokens")),
+        "mean_total_tokens": mean_tokens,
         "mean_duration_ms": _mean(labels, ("cost", "duration_ms")),
         "mean_tool_calls": _mean(labels, ("cost", "n_tool_calls")),
         "mean_cost_score": _mean(labels, ("cost_score",)),
         "summary": summary,
     }
+
+
+def token_total(batch: dict) -> int | None:
+    """Read the replay total or the standard scorer's overall total."""
+    total = batch.get("total_tokens")
+    summary = batch.get("summary")
+    if total is None and isinstance(summary, list) and summary and isinstance(summary[0], dict):
+        row = summary[0]
+        if row.get("Group") == "overall" and row.get("Total") == batch.get("n_scored"):
+            total = row.get("Tokens")
+    return total if type(total) is int and total >= 0 else None
+
+
+def _measured_token_mean(batch: dict) -> Fraction | None:
+    """Require an exact round trip to the supplied mean."""
+    n = batch.get("n_cases", batch.get("n_scored"))
+    if type(n) is not int or n <= 0:
+        return None
+    mean = batch["mean_total_tokens"]
+    total = token_total(batch)
+    if total is None:
+        # Public verdicts retain only the count and means. If a single token
+        # exceeds the float spacing, at most one integer can give this mean.
+        if math.ulp(mean) >= 1 / n:
+            return None
+        total = math.floor(Fraction(mean) * n)
+        if total / n != mean:
+            total += 1
+    try:
+        return Fraction(total, n) if total / n == mean else None
+    except OverflowError:
+        return None
 
 
 def compare_batches(before: dict, after: dict) -> dict:
@@ -306,6 +346,10 @@ def compare_batches(before: dict, after: dict) -> dict:
     requires an accuracy gain or token reduction; the Outer Gate does not require
     strict improvement. Avg Score and duration are descriptive, not acceptance
     criteria. Missing/invalid required measurements raise instead of passing.
+
+    Compare the exact ratios of token totals to case counts when both are
+    available. Otherwise compare the supplied decimal means without inferring
+    missing precision. Report the original measurements and float deltas.
 
     Callers must establish identical cohort membership and complete measurements
     before comparing aggregates. This function does not inspect case identities.
@@ -338,9 +382,13 @@ def compare_batches(before: dict, after: dict) -> dict:
     dur = d("mean_duration_ms", lower_better=True)
 
     acc_ok = acc["delta"] >= 0
-    cost_ok = tok["delta"] <= max(0.05 * tok["before"], 1)
-    strictly = bool(acc_ok and cost_ok and (
-        acc["delta"] > 0 or tok["delta"] < 0))
+    # Both sides must use the same representation. Keep the displayed deltas.
+    baseline, candidate = _measured_token_mean(before), _measured_token_mean(after)
+    if baseline is None or candidate is None:
+        baseline, candidate = Fraction(str(tok["before"])), Fraction(str(tok["after"]))
+    cost_ok = candidate - baseline <= max(baseline / 20, 1)
+    tok["improved"] = candidate < baseline
+    strictly = bool(acc_ok and cost_ok and (acc["delta"] > 0 or tok["improved"]))
     return {
         "top1_accuracy": acc, "avg_score": avg, "accuracy": full,
         "tokens": tok, "duration": dur,

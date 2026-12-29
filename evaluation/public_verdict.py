@@ -12,7 +12,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from evolve.evaluate import compare_batches
+from evolve.evaluate import compare_batches, token_total
 
 
 def public_verdict(before: dict, after: dict, round_number: int) -> dict:
@@ -39,10 +39,12 @@ def public_verdict(before: dict, after: dict, round_number: int) -> dict:
         for field in ("n_cases", "n_trajectories", "n_labeled"):
             if field in aggregate and (type(aggregate[field]) is not int or aggregate[field] != n):
                 raise ValueError("outer inventory differs from scored count; resolve missing observations")
-        clean.append(({"top1_accuracy": accuracy,
-                       "mean_total_tokens": a.get("mean_total_tokens")}, n))
-    (before_metrics, n), (after_metrics, m) = clean
-    if n != m:
+        clean.append({"top1_accuracy": accuracy, "n_cases": n,
+                      "total_tokens": token_total(a),
+                      "mean_total_tokens": a.get("mean_total_tokens")})
+    before_metrics, after_metrics = clean
+    n = before_metrics["n_cases"]
+    if n != after_metrics["n_cases"]:
         raise ValueError("before/after case counts differ; verify the same frozen verification bed B")
     gate = compare_batches(before_metrics, after_metrics)
     # Explicit allowlist: never forward private case-level reports or paths.
