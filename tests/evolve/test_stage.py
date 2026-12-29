@@ -42,6 +42,19 @@ def source_root(tmp_path):
     return root
 
 
+def test_manifest_round_trip_with_cp936_default(tmp_path, monkeypatch):
+    manifest = {"source_root": "D:/数据/OpsHarness"}
+    stage._write_manifest(tmp_path, manifest)
+    read_text = Path.read_text
+
+    def read_with_cp936_default(path, encoding=None, **kwargs):
+        return read_text(path, encoding="cp936" if encoding is None else encoding, **kwargs)
+
+    # The UTF-8 bytes also decode under CP936, but produce a different path.
+    monkeypatch.setattr(Path, "read_text", read_with_cp936_default)
+    assert stage._read_manifest(tmp_path) == manifest
+
+
 def test_create_copies_harness_but_not_evolve_state(source_root):
     info = stage.create_stage(source_root, DS)
     sr = Path(info["stage_root"])
