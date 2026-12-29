@@ -95,7 +95,7 @@ def _read_manifest(stage_root: Path) -> dict:
     p = Path(stage_root) / MANIFEST
     if not p.exists():
         raise FileNotFoundError(f"not a stage environment (no {MANIFEST}): {stage_root}")
-    return json.loads(p.read_text())
+    return json.loads(p.read_text(encoding="utf-8"))
 
 
 def _write_manifest(stage_root: Path, manifest: dict) -> None:
