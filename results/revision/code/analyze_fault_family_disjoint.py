@@ -32,7 +32,7 @@ def digest(p): return hashlib.sha256(p.read_bytes()).hexdigest()
 
 def parse(source):
     records=[]; model=None; columns=None
-    for line_no,line in enumerate(source.read_text().splitlines(),1):
+    for line_no,line in enumerate(source.read_text(encoding='utf-8').splitlines(),1):
         if line.startswith('### '): model=MODEL_MAP[line[4:].strip()]
         if not line.startswith('|'): continue
         cells=[c.strip() for c in line.strip().strip('|').split('|')]
@@ -110,7 +110,7 @@ def adjust(rows,label):
 
 def run():
     context_path=SOURCE.parent/'fault_family_disjoint_analysis_context.json'
-    context=json.loads(context_path.read_text());assert context['source_sha256']==digest(SOURCE),'Source changed: rereview context and narrative.'
+    context=json.loads(context_path.read_text(encoding='utf-8'));assert context['source_sha256']==digest(SOURCE),'Source changed: rereview context and narrative.'
     records=parse(SOURCE); invalid=[r for r in records if not r['valid']]
     assert not invalid, 'Invalid counts: repair author input before producing complete statistics.'
     cells=[r|summarize(r['values']) for r in records]
@@ -189,14 +189,14 @@ def run():
     for r in cells:duplicates[(r['denominator'],tuple(r['counts']))].append({k:r[k] for k in ['model','method','dataset','fold']})
     duplicate_arrays=[dict(denominator=k[0],counts=list(k[1]),cells=v) for k,v in duplicates.items() if len(v)>1]
     sources=[SOURCE,main_source,new_source,ROOT/context['split_definition_source'],ROOT/'context/family-evidence-scope.json']
-    result=dict(analysis_date='2026-11-09',source_sha256={str(p.relative_to(ROOT)):digest(p) for p in sources},context=context,
+    result=dict(analysis_date='2026-11-09',source_sha256={p.relative_to(ROOT).as_posix():digest(p) for p in sources},context=context,
         models=MODELS,methods=METHODS,datasets_order=DATASETS,denominators=DENOMS,held_out_families=FAMILIES,
         counts=dict(arrays=len(cells),scalars=sum(len(r['counts']) for r in cells),invalid_arrays=len(invalid),zero_sd_cells=sum(r['zero_observed_variance'] for r in cells),duplicate_array_groups=len(duplicate_arrays)),
         cells=cells,dataset_statistics=datasets,dataset_comparisons=comparisons,fold_comparisons=fold_comparisons,
         baseline_contrasts=contrasts,leave_one_fold_out=loo_folds,across_backbone_means=across,
         main_comparisons=main_comparisons,main_gain_comparisons=gain_changes,duplicate_arrays=duplicate_arrays)
     OUT.mkdir(exist_ok=True)
-    (OUT/'analysis_results.json').write_text(json.dumps(result,ensure_ascii=False,indent=2,allow_nan=False)+'\n')
+    (OUT/'analysis_results.json').write_text(json.dumps(result,ensure_ascii=False,indent=2,allow_nan=False)+'\n', encoding='utf-8')
     for key in ['cells','dataset_statistics','dataset_comparisons','fold_comparisons','baseline_contrasts','leave_one_fold_out','across_backbone_means','main_comparisons','main_gain_comparisons','duplicate_arrays']:
         write_csv(OUT/(key+'.csv'),result[key])
     raw=[{k:r[k] for k in ['model','method','dataset','fold','denominator','source_line']}|dict(run_id=i,count=c,score=100*c/r['denominator']) for r in records for i,c in enumerate(r['counts'],1)]
