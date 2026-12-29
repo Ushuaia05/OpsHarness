@@ -7,12 +7,17 @@ Both gate on the aligned headline metric **Top-1 accuracy** (the agent's #1 answ
 mean tokens as the cost axis. **Avg Score** is reported separately.
 """
 
+import math
 import sys
 from pathlib import Path
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from evaluation.public_verdict import public_verdict  # noqa: E402
 from evolve import evaluate  # noqa: E402
+from evolve.verification import _metrics  # noqa: E402
 
 
 def agg(top1_acc, avg_score, tokens):
@@ -62,3 +67,66 @@ def test_cost_blowup_blocks_both_gates_even_with_accuracy_gain():
 def test_small_cost_drift_within_5pct_tolerated():
     c = evaluate.compare_batches(agg(0.5, 0.5, 100_000), agg(0.7, 0.7, 104_000))
     assert c["cost_not_increased"] is True and c["strictly_better"] is True
+
+
+@pytest.mark.parametrize("rollup", [_metrics, evaluate.aggregate])
+@pytest.mark.parametrize("n, baseline, limit", [
+    (10, 10_040, 10_542),
+    (3, 3_020, 3_171),
+    (30, 30_940, 32_487),
+    (3, 11, 14),                    # one extra token per case
+    (300, 300_000, 315_000),         # two decimal places can hide one token
+    (10, 10**17, 105 * 10**15),      # adjacent totals can share a float
+])
+def test_inclusive_token_limit(rollup, n, baseline, limit):
+    def batch(total, hits):
+        q, r = divmod(total, n)
+        return rollup([
+            {"score": dict(status="ok", dataset="demo", subset="", Top1Correct=i < hits,
+                           Correct=i < hits, Partial=False, Score=int(i < hits)),
+             "cost": {"total_tokens": q + (i < r)}}
+            for i in range(n)
+        ])
+
+    before = batch(baseline, n // 2)
+    for total in (limit - 1, limit, limit + 1):
+        after = batch(total, n // 2 + 1)
+        gate = evaluate.compare_batches(before, after)
+        verdict = public_verdict(before, after, 1)
+        expected = total <= limit
+        assert (gate["strictly_better"], verdict["non_regression"]) == (expected, expected)
+        if rollup is evaluate.aggregate:
+            assert after["mean_total_tokens"] == total / n
+            assert after["summary"][0]["Avg Tokens"] == round(total / n, 2)
+
+
+def test_cost_reduction_with_identical_float_means():
+    before = _metrics([{"score": {"Top1Correct": 1}, "cost": {"total_tokens": 10**17}}])
+    after = _metrics([{"score": {"Top1Correct": 1}, "cost": {"total_tokens": 10**17 - 1}}])
+    assert before["mean_total_tokens"] == after["mean_total_tokens"]
+    gate = evaluate.compare_batches(before, after)
+    assert gate["tokens"]["improved"] and gate["strictly_better"]
+
+
+def test_mean_only_boundary_has_no_extra_tolerance():
+    before = agg(0.5, 0.5, 1004)
+    after = agg(0.6, 0.6, 1054.2)
+    assert evaluate.compare_batches(before, after)["strictly_better"]
+    after["mean_total_tokens"] = math.nextafter(1054.2, math.inf)
+    assert not evaluate.compare_batches(before, after)["cost_not_increased"]
+
+
+def test_identical_means_with_only_one_count_are_not_a_cost_gain():
+    before = agg(0.5, 0.5, 3020 / 3)
+    after = dict(before, n_scored=3)
+    for left, right in ((before, after), (after, before)):
+        gate = evaluate.compare_batches(left, right)
+        assert gate["non_regression"] and not gate["strictly_better"]
+
+
+def test_tied_accuracy_and_cost_only_pass_non_regression():
+    before = agg(0.5, 0.5, 1004)
+    gate = evaluate.compare_batches(before, before)
+    assert gate["non_regression"] and not gate["strictly_better"]
+    after = agg(math.nextafter(0.5, 0), 0.6, 1003)
+    assert not evaluate.compare_batches(before, after)["non_regression"]

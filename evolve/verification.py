@@ -558,14 +558,18 @@ def refinement(root, sr):
     )
 
 
-def _metrics(labels):
+def _metrics(labels, *, include_total=True):
     if not labels:
         raise ValueError("empty measurement")
-    return dict(
+    total = sum(r["cost"]["total_tokens"] for r in labels)
+    metrics = dict(
         n_scored=len(labels),
         top1_accuracy=sum(r["score"]["Top1Correct"] for r in labels) / len(labels),
-        mean_total_tokens=sum(r["cost"]["total_tokens"] for r in labels) / len(labels),
+        mean_total_tokens=total / len(labels),
     )
+    if include_total:
+        metrics["total_tokens"] = total
+    return metrics
 
 
 def _compare(sr, store, plan, group, tag, fingerprint, run=False, changes=()):
@@ -651,7 +655,7 @@ def _gates(root, sr, phase, run):
         _wave(sr, store, plan, "bed", "baseline", plan["base"], True)
         m["baseline_ready"] = True
         stage._write_manifest(sr, m)
-        return {"source": _metrics(source), "baseline_ready": True}
+        return {"source": _metrics(source, include_total=False), "baseline_ready": True}
     if not m.get("baseline_ready"):
         raise ValueError("complete the pristine baseline before replay")
     records = proposals.audit(root, sr)

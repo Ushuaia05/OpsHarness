@@ -1209,6 +1209,18 @@ class GateTests(StageFixture):
         self.assertEqual(len({r["knowledge"] for r in receipts}), 2)
         self.assertNotIn("private rationale", json.dumps(receipts))
 
+    def test_verification_accepts_exact_token_limit_on_promotion(self):
+        self.costs["01"] = 1020  # 3,020 tokens across the three verification cases
+        self.start()
+        self.replay("source")
+        self.costs["01"] = 1171  # 3,171 tokens (+5%), with unchanged Top-1
+        verdict = self.replay("verify")
+        self.assertTrue(verdict["non_regression"])
+        self.assertNotIn("total_tokens", verdict)
+        path = self.sr / "verifier_gate_r1.json"
+        self.assertEqual(verification.read_public_verdict(path, 1), verdict)
+        self.assertEqual(self.promote()["verification"], verdict)
+
     def test_noop_cost_and_measurement_failures(self):
         self.start()
         self.answers["04"] = BAD
