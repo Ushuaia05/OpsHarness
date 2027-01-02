@@ -302,6 +302,14 @@ class MiningTests(unittest.TestCase):
         self.assertEqual(report["tool_candidates"][0]["support"], 2)
         self.assertNotIn("private-ticket", json.dumps(report))
 
+    def _tool_source(self, name, task):
+        path = self.dir / (name + ".json")
+        traj = make_traj(name, task, [GOOD], [call(CMD)])
+        traj["incident_id"] = "event-" + name
+        path.write_text(json.dumps(traj))
+        ev.write_label(path, ev.build_label(traj, TRUTH, dataset=DS))
+        return path
+
     def test_same_instant_is_not_independent_tool_support(self):
         for name, task in [
             ("a", "2025-01-15  10:00 to 10:30 UTC latency"),
@@ -309,17 +317,22 @@ class MiningTests(unittest.TestCase):
             ("c", "2025-01-15 18:00+08:00 to 18:30+08:00 memory"),
             ("d", "2025-01-15 10:00+08:00 to 10:30+08:00 delay"),
         ]:
-            path = self.dir / (name + ".json")
-            traj = make_traj(name, task, [GOOD], [call(CMD)])
-            traj["incident_id"] = "event-" + name
-            path.write_text(json.dumps(traj))
-            ev.write_label(path, ev.build_label(traj, TRUTH, dataset=DS))
-            self.paths.append(path)
+            self.paths.append(self._tool_source(name, task))
         for paths in (self.paths, self.paths[::-1]):
             self.assertEqual(mine(DS, paths)["tool_candidates"][0]["support"], 2)
         result = mine(DS, self.paths[:3])
         self.assertEqual(result["recurring"], [])
         self.assertEqual(result["tool_candidates"], [])
+
+    def test_dashed_ranges_do_not_add_tool_support(self):
+        ref = self._tool_source("a", "2025-01-15 10:00 to 10:30 UTC latency")
+        other = self._tool_source("c", "2025-01-15 11:00 to 11:30 UTC memory")
+        for sep in (" - ", "–", "-"):
+            same = self._tool_source("b", f"2025-01-15 10:00{sep}10:30 UTC CPU")
+            for pair in ([ref, same], [same, ref]):
+                self.assertEqual(mine(DS, pair)["tool_candidates"], [], sep)
+                candidates = mine(DS, pair + [other])["tool_candidates"]
+                self.assertEqual([row["support"] for row in candidates], [2], sep)
 
     def test_cross_window_incident_alias_is_transitive(self):
         for name, day in (("a", 1), ("b", 2), ("c", 2), ("d", 1)):
@@ -1307,6 +1320,13 @@ class GateTests(StageFixture):
     def test_readme_range_cannot_also_enter_bed(self):
         self._reject_pair("2025-01-15 10:00 to 10:30 UTC", "2025-01-15 18:00+08:00 to 18:30+08:00")
 
+    def test_dashed_ranges_cannot_also_enter_bed(self):
+        ref = "2025-01-15 10:00 to 10:30 UTC"
+        for sep in (" - ", "–", "-"):
+            dashed = f"2025-01-15 10:00{sep}10:30 UTC"
+            self._reject_pair(ref, dashed)
+            self._reject_pair(dashed, ref)
+
     def test_same_window_with_extra_whitespace(self):
         self._reject_pair("2025-01-15  10:00 to 10:30 UTC", "2025-01-15 18:00+08:00 to 18:30+08:00")
 
@@ -1337,6 +1357,31 @@ class GateTests(StageFixture):
         with self.assertRaisesRegex(ValueError, "source and B overlap"):
             self.replay("baseline")
         self.assertEqual(self.calls, [])
+
+    def _recheck_dashed_source(self, sep):
+        dashed = f"2025-01-15 10:00{sep}10:30 UTC"
+        self._window_pair(dashed, "2025-01-15 10:00 to 10:30 UTC")
+        current = ev.incident_window
+
+        def legacy(task):
+            if task.startswith(dashed):
+                return None if sep == "-" else ("2025-01-15 10:00", "2025-01-15 10:30Z")
+            return current(task)
+
+        with patch.object(ev, "incident_window", legacy):
+            self.prepare()
+        with self.assertRaisesRegex(ValueError, "source and B overlap"):
+            self.replay("baseline")
+        self.assertEqual(self.calls, [])
+
+    def test_frozen_spaced_hyphen_range(self):
+        self._recheck_dashed_source(" - ")
+
+    def test_frozen_en_dash_range(self):
+        self._recheck_dashed_source("–")
+
+    def test_frozen_compact_hyphen_range(self):
+        self._recheck_dashed_source("-")
 
     def test_ordinary_misses_are_still_counted(self):
         from evolve.measurement import terminal_error
@@ -2062,6 +2107,35 @@ class ManifestTests(unittest.TestCase):
             other = self._window("2025-01-15 " + text)
             self.assertTrue(other, text)
             self.assertNotEqual(other, key, text)
+
+    def test_dashed_ranges_share_utc_across_midnight(self):
+        key = self._window("2025-01-15T23:50Z to 2025-01-16T00:10Z")
+        self.assertTrue(key)
+        for sep in (" - ", "–", "-"):
+            self.assertEqual(self._window(f"2025-01-15 23:50{sep}00:10 UTC"), key, sep)
+
+    def test_dashed_ranges_preserve_explicit_start_offsets(self):
+        key = self._window("2025-01-15 10:00 to 10:30 UTC")
+        self.assertTrue(key)
+        for start in ("18:00+08:00", "05:00-05:00"):
+            self.assertEqual(self._window(f"2025-01-15 {start}-10:30 UTC"), key, start)
+
+    def test_negative_offset_is_not_a_second_clock(self):
+        for task in ("2025-01-15T10:00-05:00", "2025-01-15 10:00-10:30"):
+            self.assertFalse(self._window(task), task)
+            with self.assertRaisesRegex(ValueError, "incident_id required"):
+                verification._case(dict(case_id="b", task=task, truth=TRUTH), DS, False)
+        task = "2025-01-15 10:00-05:00 to 10:30-05:00"
+        shifted = self._window(task)
+        self.assertTrue(shifted)
+        self.assertEqual(shifted, self._window("2025-01-15 15:00 to 15:30 UTC"))
+        self.assertEqual(shifted, self._window(task + " UTC conversion"))
+        dated = "2025-01-15 10:00-05:00 UTC to 2025-01-15 10:30-05:00"
+        self.assertEqual(shifted, self._window(dated))
+        self.assertNotEqual(shifted, self._window("2025-01-15 10:00 to 10:30 UTC"))
+
+    def test_compact_range_does_not_consume_incomplete_offset(self):
+        self.assertFalse(self._window("2025-01-15 10:00-10:30 UTC+ 08:00"))
 
     def test_unsupported_offset_does_not_fall_back_to_utc(self):
         for suffix in ("UTC+530", "UTC+08:5", "UTC+8.5", "UTC+08:60", "UTC+", "UTC-", "UTC+ 08:00"):

@@ -124,6 +124,7 @@ _INCIDENT_TIME = re.compile(
     r"(?: ?(?P<zone>UTC ?[+-](?!\d{4}[-/]\d)\d+(?::\d+)*"
     r"|[+-]\d{2}:?\d{2}(?![:\d]|[-/]\d)|(?:Z|UTC)(?![A-Za-z0-9_])))?"
 )
+_RANGE_SEPARATOR = re.compile(r" to | ?[-–] ?")
 # The English dates accepted by _DATE_RE should not depend on LC_TIME.
 _MONTHS = {
     name: i
@@ -176,15 +177,30 @@ def incident_window(task: str) -> tuple[str, str] | None:
     text = " ".join(original_task(task).split()).replace("\N{MINUS SIGN}", "-")
     date = _DATE_RE.search(text)
     clocks = list(_INCIDENT_TIME.finditer(text))
-    if not date or len(clocks) < 2:
+    if not date or not clocks:
         return None
     dated = [c for c in clocks if c["day"]]
-    # Prefer two explicit dates over incidental clocks in the question.
-    first, last = (dated if len(dated) >= 2 else clocks)[:2]
+    share_utc = False
+    if len(dated) >= 2:
+        # Prefer two explicit dates over incidental clocks in the question.
+        clocks = dated
+    elif clocks[0]["day"]:
+        # In "10:00-10:30 UTC" the dash looks like an offset sign. Only split
+        # a complete start timestamp from an end clock with its own UTC marker.
+        for sep in _RANGE_SEPARATOR.finditer(text, clocks[0].end("clock")):
+            left = _INCIDENT_TIME.fullmatch(text, clocks[0].start(), sep.start())
+            if not left:
+                break
+            right = _INCIDENT_TIME.match(text, sep.end())
+            if right and not right["day"] and right[0].endswith(" UTC"):
+                clocks = [left, right]
+                share_utc = True
+                break
+    if len(clocks) < 2:
+        return None
+    first, last = clocks[:2]
     day = dated[0]["day"] if dated else date[0]
     one_date = first["day"] is not None and last["day"] is None
-    # Only the README form "2025-01-15 10:00 to 10:30 UTC" shares a trailing UTC.
-    share_utc = one_date and text[first.end():last.start()] == " to " and last[0].endswith(" UTC")
     try:
         a = _incident_stamp(first, day, "UTC" if share_utc else "")
         b = _incident_stamp(last, day)
